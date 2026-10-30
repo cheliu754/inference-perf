@@ -17,6 +17,12 @@ adds `request_session_id` for the wire identity sent through
 `api.session_id_header_key`. Parent requests omit `request_session_id` because their
 wire identity is already the enclosing `session_id`.
 
+Each entry also carries `request_id`, the ID sent through `api.request_id_header_key`
+(`x-request-id` by default), so a request can be found in server logs that keep it,
+even one that failed without a response. An ID already set under that header through
+`api.headers` is sent and reported as is. With an empty `api.request_id_header_key`,
+no ID is generated or reported.
+
 ## Understanding the Report Structure
 
 Here is an example snippet from a `summary_lifecycle_metrics.json` report:
