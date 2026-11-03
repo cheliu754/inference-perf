@@ -25,6 +25,14 @@ is sent unchanged and reported. Entries omit `request_id` when
 `api.request_id_header_key` is empty. In that case an ID set through `api.headers`
 is still sent, but not reported.
 
+Entries also carry `server_request_id`, the ID the server reported (`chatcmpl-...`
+from vLLM), for correlation with the logs of a server that ignores
+`api.request_id_header_key`. It is the response body's `id` (Anthropic's
+`message.id`), or the `x-request-id` response header when the body has none. For a
+streamed response, it comes from the first complete event that carries an ID.
+Entries omit `server_request_id` when no ID can be read, including when no response
+came back.
+
 ## Understanding the Report Structure
 
 Here is an example snippet from a `summary_lifecycle_metrics.json` report:
