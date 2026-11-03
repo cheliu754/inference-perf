@@ -23,6 +23,12 @@ even one that failed without a response. An ID already set under that header thr
 `api.headers` is sent and reported as is. With an empty `api.request_id_header_key`,
 no ID is generated or reported.
 
+Entries also carry `server_request_id`, the ID the server reported (`chatcmpl-...`
+from vLLM), for servers that ignore that header: the response body's `id` (from the
+first streamed event that has one, or Anthropic's `message.id`), else the
+`x-request-id` response header. Entries omit it when no ID can be read, including
+when no response came back.
+
 ## Understanding the Report Structure
 
 Here is an example snippet from a `summary_lifecycle_metrics.json` report:
