@@ -34,6 +34,7 @@ from inference_perf.apis import (
 from inference_perf.apis.anthropic_messages import ANTHROPIC_VERSION, parse_anthropic_content
 from inference_perf.apis.response_errors import InvalidResponseError
 from inference_perf.apis.base import is_stage_teardown_cancelled, stage_teardown_cancelled_error
+from inference_perf.apis.request_phase import server_request_id_of, watch_server_request_id
 from inference_perf.apis.streaming_parser import StreamInterruptedError
 from inference_perf.apis.request_body import build_request_body
 from inference_perf.client.batch.client import BatchClient
@@ -46,7 +47,6 @@ from typing import Iterator, List, Mapping, Optional, Any, Dict, Sequence, Tuple
 import aiohttp
 import asyncio
 import random
-import re
 from asyncio import sleep
 import json
 import time
@@ -70,11 +70,6 @@ _READINESS_POLL_INTERVAL_SEC = 1.0
 _READINESS_PROBE_TIMEOUT_SEC = 5.0
 # Probed when a profile names no readiness route of its own.
 _READINESS_FALLBACK_ROUTE = "/v1/models"
-
-# SSE lines may also end in CRLF or a lone CR; they are normalized to LF before events are split.
-_SSE_LINE_ENDING = re.compile(r"\r\n?")
-# An event's payload is its `data` lines joined; comments and other fields may sit between them.
-_SSE_DATA_FIELD = re.compile(r"^data: ?(.*)", re.MULTILINE)
 
 
 class OpenAIMetrics(BaseMetrics):
@@ -492,46 +487,13 @@ def _strip_embeddings_vectors(response_content: str) -> str:
     return json.dumps({key: body[key] for key in ("model", "usage") if key in body})
 
 
-def _iter_response_objects(body: str) -> Iterator[dict[str, object]]:
-    """Yield the body parsed as a JSON object, or each event of a streamed body that parses as one."""
+def _read_body_request_id(body: str) -> Optional[str]:
+    """Return the server's ID from a body that is a single JSON object, else None."""
     # JSON nested too deeply to parse raises RecursionError, which is not a ValueError.
     try:
-        data = json.loads(body)
+        return server_request_id_of(json.loads(body))
     except (ValueError, RecursionError):
-        text = _SSE_LINE_ENDING.sub("\n", body)
-        start = 0
-        # Only a blank line ends an event, so an unterminated tail is skipped.
-        while (end := text.find("\n\n", start)) != -1:
-            event = text[start:end]
-            start = end + 2
-            try:
-                data = json.loads("\n".join(_SSE_DATA_FIELD.findall(event)))
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(data, dict):
-                yield data
-        return
-    if isinstance(data, dict):
-        yield data
-
-
-def _as_request_id(candidate: object) -> Optional[str]:
-    """Return ``candidate`` as a string ID if it is a non-blank string or an integer, else None."""
-    # bool is a subclass of int, so True would otherwise be reported as "True".
-    if isinstance(candidate, bool) or not isinstance(candidate, (str, int)):
         return None
-    return str(candidate).strip() or None
-
-
-def _read_server_request_id(headers: Mapping[str, str], body: str) -> Optional[str]:
-    """Return the ``id`` in the body, from the first streamed event that has one, else the ``x-request-id`` header."""
-    for data in _iter_response_objects(body):
-        # Anthropic's message_start nests the ID in message, SGLang's /generate in meta_info.
-        for source in (data, data.get("message"), data.get("meta_info")):
-            request_id = _as_request_id(source.get("id")) if isinstance(source, dict) else None
-            if request_id is not None:
-                return request_id
-    return _as_request_id(headers.get("x-request-id"))
 
 
 def is_retryable_transport_error(exc: BaseException) -> bool:
@@ -891,17 +853,24 @@ class openAIModelServerClientSession(ModelServerClientSession):
         retries_recovered = False
         # Set once the attempt loop exits; read again after the span closes.
         retry_wasted_sec: Optional[float] = None
+        # The server's ID, as the response parsers report it from the body they parse. Not
+        # cleared between attempts: only an attempt that got no response is retried, so at
+        # most one attempt reads a body.
+        reported_request_ids: List[str] = []
 
         # Get session OTEL context if available (for OTel trace replay)
         parent_context = self._get_session_otel_context(data)
 
         # Start OTEL tracing
-        with self.client.otel.trace_llm_request(
-            operation_name=operation_name,
-            model_name=effective_model_name,
-            request_data=payload,
-            parent_context=parent_context,
-        ) as span:
+        with (
+            self.client.otel.trace_llm_request(
+                operation_name=operation_name,
+                model_name=effective_model_name,
+                request_data=payload,
+                parent_context=parent_context,
+            ) as span,
+            watch_server_request_id(reported_request_ids.append),
+        ):
             # Attempt loop for transport faults raised before response headers were
             # obtained (see is_retryable_transport_error). Retries stay inside the span and
             # record one RequestLifecycleMetric, so a recovered request is not counted twice.
@@ -921,6 +890,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 response_content = ""
                 caught_exception = None
                 log_message = ""
+                # Set from a 202 enqueue body when async polling, along with that 202 response.
+                enqueued_id: Optional[str] = None
+                enqueue_response: Optional[aiohttp.ClientResponse] = None
                 try:
                     post_data: Union[str, aiohttp.FormData] = (
                         _build_multipart_form(payload, multipart_files) if multipart_files is not None else request_data
@@ -1030,10 +1002,14 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 raise
 
                     if enqueue_pending and polling_cfg is not None:
+                        # Kept here rather than in the poll, so a poll that raises still leaves both.
+                        enqueued_id = _extract_async_request_id(enqueue_body, polling_cfg)
+                        enqueue_response = response
                         response, response_content, info, error, caught_exception = await self._poll_enqueued_result(
                             data=data,
                             polling_cfg=polling_cfg,
                             enqueue_body=enqueue_body,
+                            req_id=enqueued_id,
                             request_headers=headers,
                             attempt_start=attempt_start,
                             lora_adapter=lora_adapter,
@@ -1149,8 +1125,18 @@ class openAIModelServerClientSession(ModelServerClientSession):
         if data.graph_event_id:
             info.graph_event_id = data.graph_event_id
 
-        # Read before the embeddings body is stripped below, which drops its `id`.
-        server_request_id = _read_server_request_id(response.headers, response_content) if response is not None else None
+        # The server's ID: from the body, else the enqueued job's when async polling, else
+        # the x-request-id header. A successful body was read by its API's parser, which
+        # reported its ID above, so a body is parsed here, as one JSON object, only on a
+        # failure (every non-200 is one) whose parser, if any ran, reported no ID.
+        body_request_id = reported_request_ids[0] if reported_request_ids else None
+        if body_request_id is None and response is not None and error is not None:
+            body_request_id = _read_body_request_id(response_content)
+        # A 202 whose body named no job leaves no response, so that 202's header is read.
+        header_source = response if response is not None else enqueue_response
+        header_value = header_source.headers.get("x-request-id") if header_source is not None else None
+        header_request_id = header_value.strip() if isinstance(header_value, str) else ""
+        server_request_id = body_request_id or enqueued_id or header_request_id or None
 
         # Only a successful body is stripped. A failed one is kept whole because it
         # carries the server's error message, including a 200 recorded as a failure.
@@ -1207,13 +1193,13 @@ class openAIModelServerClientSession(ModelServerClientSession):
         data: InferenceAPIData,
         polling_cfg: AsyncPollingConfig,
         enqueue_body: str,
+        req_id: Optional[str],
         request_headers: Mapping[str, str],
         attempt_start: float,
         lora_adapter: Optional[str],
     ) -> Tuple[
         Optional[aiohttp.ClientResponse], str, Optional[InferenceInfo], Optional[ErrorResponseInfo], Optional[Exception]
     ]:
-        req_id = _extract_async_request_id(enqueue_body, polling_cfg)
         if not req_id:
             err = ErrorResponseInfo(
                 error_msg=enqueue_body or "202 Accepted response missing request ID",

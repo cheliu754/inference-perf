@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any, List, Optional, Tuple
 
 from inference_perf.config.common import StrictBaseModel
+from inference_perf.config.redaction import is_credential_header
 from pydantic import Field, NonNegativeInt, model_validator
 
 
@@ -259,6 +260,30 @@ class APIConfig(StrictBaseModel):
         default="x-request-id",
         description="Header used to send a client-generated ID with each request, reported as request_id in per-request entries. An empty string turns this off; a request ID set through api.headers is still sent but not reported.",
     )
+
+    @model_validator(mode="after")
+    def validate_request_id_header_key(self) -> "APIConfig":
+        # The value sent under this header is written to the per-request report unredacted,
+        # so it must be the client's own ID: not a credential, and not another header's value.
+        key = self.request_id_header_key
+        if not key:
+            return self
+        if is_credential_header(key):
+            raise ValueError(
+                f"request_id_header_key {key!r} names a credential header, whose value would be written to the per-request report"
+            )
+        for field, other in (
+            ("session_id_header_key", self.session_id_header_key),
+            ("session_token_header_key", self.session_token_header_key),
+        ):
+            if other and other.lower() == key.lower():
+                # A config written before this field existed may already send the session under
+                # x-request-id. The default then yields, sending no request ID, so it still loads.
+                if "request_id_header_key" not in self.model_fields_set:
+                    self.request_id_header_key = None
+                    return self
+                raise ValueError(f"request_id_header_key {key!r} is also {field}, whose value would be reported as request_id")
+        return self
 
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":

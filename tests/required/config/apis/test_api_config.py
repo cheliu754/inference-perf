@@ -14,6 +14,7 @@
 """Validity rules for ``inference_perf.config.apis``."""
 
 from argparse import ArgumentParser
+from typing import Optional
 
 import pytest
 from pydantic import ValidationError
@@ -44,6 +45,43 @@ def test_api_config_defaults() -> None:
 # APIConfig() with no request_id_header_key sends the client-generated request ID as x-request-id.
 def test_api_config_request_id_header_key_defaults_to_x_request_id() -> None:
     assert APIConfig().request_id_header_key == "x-request-id"
+
+
+# request_id_header_key "Authorization", "x-api-key", "x-auth-token", "x-client-secret" or "Cookie"
+# (one per credential fragment) is rejected, since its value would be written to the report.
+@pytest.mark.parametrize("key", ["Authorization", "x-api-key", "x-auth-token", "x-client-secret", "Cookie"])
+def test_api_config_request_id_header_key_rejects_credential_headers(key: str) -> None:
+    with pytest.raises(ValidationError, match="names a credential header"):
+        APIConfig(request_id_header_key=key)
+
+
+# request_id_header_key "X-Session-Affinity", set explicitly, with session_token_header_key or
+# session_id_header_key "x-session-affinity" is rejected, since that header's value would be
+# reported as request_id.
+@pytest.mark.parametrize("field", ["session_token_header_key", "session_id_header_key"])
+def test_api_config_request_id_header_key_rejects_a_session_header(field: str) -> None:
+    with pytest.raises(ValidationError, match=f"is also {field}"):
+        APIConfig.model_validate({"request_id_header_key": "X-Session-Affinity", field: "x-session-affinity"})
+
+
+# A config that leaves request_id_header_key unset and sends its session_token_header_key or
+# session_id_header_key as "X-Request-Id" still loads, with request_id_header_key None.
+@pytest.mark.parametrize("field", ["session_token_header_key", "session_id_header_key"])
+def test_api_config_default_request_id_header_key_yields_to_a_session_header(field: str) -> None:
+    assert APIConfig.model_validate({field: "X-Request-Id"}).request_id_header_key is None
+
+
+# request_id_header_key None or "" with session_token_header_key "x-session-affinity" is accepted:
+# no request ID is sent, so nothing is reported.
+@pytest.mark.parametrize("key", [None, ""])
+def test_api_config_request_id_header_key_off_is_accepted_with_a_session_token_header(key: Optional[str]) -> None:
+    assert APIConfig(request_id_header_key=key, session_token_header_key="x-session-affinity").request_id_header_key == key
+
+
+# request_id_header_key "x-trace-id" with session_token_header_key "x-session-affinity" is accepted.
+def test_api_config_request_id_header_key_accepts_other_headers() -> None:
+    cfg = APIConfig(request_id_header_key="x-trace-id", session_token_header_key="x-session-affinity")
+    assert cfg.request_id_header_key == "x-trace-id"
 
 
 def test_response_format_json_schema_is_default() -> None:

@@ -11,19 +11,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Integration tests for ``server_request_id`` (#685).
+"""Integration tests for ``request_id`` and ``server_request_id`` (#685).
 
-The client reads the server's ID once, after the request, from the body it already
-holds, rather than in each API's parser. These tests drive the real client and the
-real response parsers against a fake that sends a complete, verbatim body, and assert
-the ID on the recorded metric: for each valid SSE framing, for a stream that opens
-with an event carrying no ID, for a 200 that the client records as an in-band error,
-for each trace-replay API data, which builds its own ``InferenceInfo`` and so is where
-an ID copied by hand used to go missing (#686), and for SGLang's /generate, which nests
-the ID in ``meta_info``.
+The stream parser reports the server's ID as it reads a streamed body, and the client
+parses a unary body once, as one JSON object. These tests drive the real client and
+the real response parsers against a fake that sends a complete, verbatim body, and
+assert the IDs on the recorded metric: for each valid SSE framing, for a stream that
+opens with an event carrying no ID, for a 200 that the client records as an in-band
+error, for each trace-replay API data, which builds its own ``InferenceInfo`` and so is
+where an ID copied by hand used to go missing (#686), for SGLang's /generate, which
+nests the ID in ``meta_info``, and for the Responses API, which nests it in ``response``.
 """
 
 import json
+import re
 
 import pytest
 
@@ -32,6 +33,7 @@ from fake_truncating_server import TruncatingSSEServer
 from openai_client_harness import ConcreteOpenAIClient, run_request_against
 
 from inference_perf.apis.chat import ChatMessage
+from inference_perf.apis.responses import ResponsesAPIData
 from inference_perf.apis.sglang_generate import SGLangGenerateAPIData
 from inference_perf.config import APIConfig, APIType
 from inference_perf.datagen.replay.replay_graph_session_datagen import (
@@ -91,13 +93,15 @@ def make_replay_data(cls: type[SessionChatCompletionAPIData]) -> SessionChatComp
     ],
 )
 async def test_server_request_id_read_from_each_sse_framing(body: str) -> None:
-    """The response parser accepts every one of these framings (#781), so the ID read
-    from the same body must not depend on which one the server chose."""
+    """The response parser accepts every one of these framings (#781), so the ID it
+    reports must not depend on which one the server chose."""
     async with TruncatingSSEServer([], missing_bytes=0, body=body) as server:
         metric = await run_request_against(server.base_url)
 
     assert metric.error is None
     assert metric.server_request_id == "cmpl-1"
+    assert metric.request_id is not None
+    assert re.fullmatch(r"[0-9a-f]{32}", metric.request_id)
 
 
 # A streaming completion body whose first event is a ping with no id, followed by
@@ -119,8 +123,8 @@ async def test_server_request_id_read_past_an_event_without_one() -> None:
 # "cmpl-1".
 @pytest.mark.asyncio
 async def test_server_request_id_kept_on_an_in_band_error() -> None:
-    """A 200 recorded as a failure keeps its body as the response (#713), and the ID is
-    read from that body, so the failed request can still be found in server logs."""
+    """A 200 recorded as a failure keeps its body as the response (#713), and the parser
+    reports the ID before it raises, so the failed request can still be found in server logs."""
     error_frame = json.dumps({"error": {"message": "The model is overloaded", "type": "server_error", "code": 503}})
     async with TruncatingSSEServer([COMPLETION_CHUNK, error_frame, "[DONE]"], missing_bytes=0) as server:
         metric = await run_request_against(server.base_url)
@@ -229,3 +233,27 @@ async def test_server_request_id_read_from_sglang_meta_info(streaming: bool, mon
 
     assert metric.error is None
     assert metric.server_request_id == "fake"
+
+
+# A streamed Responses API body opening with response.created for response "resp_1",
+# then a text delta and response.completed. Must record server_request_id "resp_1".
+@pytest.mark.asyncio
+async def test_server_request_id_read_from_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Responses API streams no top-level ``id``; the ID is in ``response``."""
+    monkeypatch.setattr(ConcreteOpenAIClient, "get_supported_apis", lambda self: [APIType.Responses])
+    events = [
+        json.dumps({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}),
+        json.dumps({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "hello"}),
+        json.dumps(
+            {
+                "type": "response.completed",
+                "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 4, "output_tokens": 1}},
+            }
+        ),
+    ]
+    data = ResponsesAPIData(messages=[ChatMessage(role="user", content="hi")], max_tokens=1)
+    async with TruncatingSSEServer(events, missing_bytes=0) as server:
+        metric = await run_request_against(server.base_url, APIConfig(type=APIType.Responses, streaming=True), data)
+
+    assert metric.error is None
+    assert metric.server_request_id == "resp_1"
