@@ -71,6 +71,14 @@ def test_api_config_default_request_id_header_key_yields_to_a_session_header(fie
     assert APIConfig.model_validate({field: "X-Request-Id"}).request_id_header_key is None
 
 
+# request_id_header_key set to "X-Request-Id", the default name, with session_token_header_key
+# or session_id_header_key "x-request-id" also loads, with request_id_header_key None.
+@pytest.mark.parametrize("field", ["session_token_header_key", "session_id_header_key"])
+def test_api_config_default_name_set_explicitly_yields_to_a_session_header(field: str) -> None:
+    cfg = APIConfig.model_validate({"request_id_header_key": "X-Request-Id", field: "x-request-id"})
+    assert cfg.request_id_header_key is None
+
+
 # request_id_header_key None or "" with session_token_header_key "x-session-affinity" is accepted:
 # no request ID is sent, so nothing is reported.
 @pytest.mark.parametrize("key", [None, ""])

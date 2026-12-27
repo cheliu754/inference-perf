@@ -92,6 +92,18 @@ def test_read_config_decodes_utf8_regardless_of_locale(tmp_path: Path, monkeypat
     assert config.api.headers == {"X-Team": "caf\u00e9 \u6771\u4eac"}
 
 
+# A config file with session_token_header_key "x-request-id" and no request_id_header_key, as
+# written before that field existed, still loads, with request_id_header_key None.
+def test_read_config_session_token_header_named_x_request_id_still_loads(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yml"
+    config_path.write_text("api:\n  session_token_header_key: x-request-id\n", encoding="utf-8")
+
+    config = read_config(str(config_path))
+
+    assert config.api.session_token_header_key == "x-request-id"
+    assert config.api.request_id_header_key is None
+
+
 def test_read_config_no_file_returns_defaults() -> None:
     assert read_config() == Config()
 

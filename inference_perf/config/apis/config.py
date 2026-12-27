@@ -278,8 +278,10 @@ class APIConfig(StrictBaseModel):
         ):
             if other and other.lower() == key.lower():
                 # A config written before this field existed may already send the session under
-                # x-request-id. The default then yields, sending no request ID, so it still loads.
-                if "request_id_header_key" not in self.model_fields_set:
+                # x-request-id. The default name then yields, sending no request ID, so it still
+                # loads. Checked by name: read_config passes every default in, so whether the
+                # field was set cannot be told.
+                if key.lower() == "x-request-id":
                     self.request_id_header_key = None
                     return self
                 raise ValueError(f"request_id_header_key {key!r} is also {field}, whose value would be reported as request_id")
