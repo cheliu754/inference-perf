@@ -496,6 +496,30 @@ def _read_body_request_id(body: str) -> Optional[str]:
         return None
 
 
+def _server_request_id(
+    *,
+    reported_ids: List[str],
+    response: Optional[aiohttp.ClientResponse],
+    response_content: str,
+    error: Optional[ErrorResponseInfo],
+    enqueued_id: Optional[str],
+    enqueue_response: Optional[aiohttp.ClientResponse],
+) -> Optional[str]:
+    """The server's ID for a request: from its body, else the job a 202 enqueue body named, else the x-request-id header.
+
+    Parsers already reported the ID of every body they read, so only a failed body is parsed here.
+    """
+    body_id = reported_ids[0] if reported_ids else None
+    if body_id is None and response is not None and error is not None:
+        body_id = _read_body_request_id(response_content)
+    # With no response (the 202 named no job), the 202's own header is read.
+    header_source = response if response is not None else enqueue_response
+    header = header_source.headers.get("x-request-id") if header_source is not None else None
+    # isinstance rather than a truth test: a mocked response's headers return Mock objects.
+    header_id = header.strip() if isinstance(header, str) else ""
+    return body_id or enqueued_id or header_id or None
+
+
 def is_retryable_transport_error(exc: BaseException) -> bool:
     """True for a connection fault raised before response headers were obtained.
 
@@ -890,7 +914,7 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 response_content = ""
                 caught_exception = None
                 log_message = ""
-                # Set from a 202 enqueue body when async polling, along with that 202 response.
+                # Kept for server_request_id when async polling: the job a 202 enqueue body names, and that 202.
                 enqueued_id: Optional[str] = None
                 enqueue_response: Optional[aiohttp.ClientResponse] = None
                 try:
@@ -1002,7 +1026,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 raise
 
                     if enqueue_pending and polling_cfg is not None:
-                        # Kept here rather than in the poll, so a poll that raises still leaves both.
+                        # Read before polling, so server_request_id can fall back to them when no poll answers
+                        # (a timeout, a cancellation or a failed connection).
                         enqueued_id = _extract_async_request_id(enqueue_body, polling_cfg)
                         enqueue_response = response
                         response, response_content, info, error, caught_exception = await self._poll_enqueued_result(
@@ -1125,18 +1150,14 @@ class openAIModelServerClientSession(ModelServerClientSession):
         if data.graph_event_id:
             info.graph_event_id = data.graph_event_id
 
-        # The server's ID: from the body, else the enqueued job's when async polling, else
-        # the x-request-id header. A successful body was read by its API's parser, which
-        # reported its ID above, so a body is parsed here, as one JSON object, only on a
-        # failure (every non-200 is one) whose parser, if any ran, reported no ID.
-        body_request_id = reported_request_ids[0] if reported_request_ids else None
-        if body_request_id is None and response is not None and error is not None:
-            body_request_id = _read_body_request_id(response_content)
-        # A 202 whose body named no job leaves no response, so that 202's header is read.
-        header_source = response if response is not None else enqueue_response
-        header_value = header_source.headers.get("x-request-id") if header_source is not None else None
-        header_request_id = header_value.strip() if isinstance(header_value, str) else ""
-        server_request_id = body_request_id or enqueued_id or header_request_id or None
+        server_request_id = _server_request_id(
+            reported_ids=reported_request_ids,
+            response=response,
+            response_content=response_content,
+            error=error,
+            enqueued_id=enqueued_id,
+            enqueue_response=enqueue_response,
+        )
 
         # Only a successful body is stripped. A failed one is kept whole because it
         # carries the server's error message, including a 200 recorded as a failure.
