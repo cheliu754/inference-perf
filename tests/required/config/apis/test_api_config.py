@@ -92,6 +92,20 @@ def test_api_config_request_id_header_key_accepts_other_headers() -> None:
     assert cfg.request_id_header_key == "x-trace-id"
 
 
+# api.headers setting X-Request-Id to "" or "  ", with the default request_id_header_key, is rejected,
+# since every request would then carry an empty request ID.
+@pytest.mark.parametrize("value", ["", "  "])
+def test_api_config_rejects_an_empty_request_id_in_api_headers(value: str) -> None:
+    with pytest.raises(ValidationError, match="api.headers X-Request-Id: empty request ID"):
+        APIConfig(headers={"X-Request-Id": value})
+
+
+# The same api.headers X-Request-Id "" with request_id_header_key "" loads: no request ID is generated
+# or reported, so the header is sent as before.
+def test_api_config_accepts_an_empty_request_id_header_when_request_ids_are_off() -> None:
+    assert APIConfig(request_id_header_key="", headers={"X-Request-Id": ""}).headers == {"X-Request-Id": ""}
+
+
 def test_response_format_json_schema_is_default() -> None:
     fmt = ResponseFormat(json_schema={"type": "object"})
     assert fmt.type == ResponseFormatType.JSON_SCHEMA

@@ -22,9 +22,11 @@ Each entry from a model server (any `server.type` but `mock`) also carries `requ
 the ID sent through `api.request_id_header_key` (`x-request-id` by default), so a request
 can be found in server logs that keep it, even one that failed without a response. An ID
 already set under that header through `api.headers` or the data's own headers (trace
-replay) is sent and reported as is. With an empty `api.request_id_header_key`, no ID is
-generated or reported. Named `x-request-id`, the key also turns off when
-`api.session_id_header_key` or `api.session_token_header_key` already names that header.
+replay) is sent and reported as is. An empty one is rejected in `api.headers` when the
+config loads, and replaced by a generated ID in the data's headers. With an empty
+`api.request_id_header_key`, no ID is generated or reported. Named `x-request-id`, the key
+also turns off when `api.session_id_header_key` or `api.session_token_header_key` already
+names that header.
 
 Entries also carry `server_request_id`, the ID the server reported (`chatcmpl-...`
 from vLLM), for servers that ignore that header: the response body's `id` (from the

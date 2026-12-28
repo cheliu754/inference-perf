@@ -285,6 +285,10 @@ class APIConfig(StrictBaseModel):
                     self.request_id_header_key = None
                     return self
                 raise ValueError(f"request_id_header_key {key!r} is also {field}, whose value would be reported as request_id")
+        # api.headers go out with every request, so an empty ID there would leave every request without one.
+        for name, value in (self.headers or {}).items():
+            if name.lower() == key.lower() and not value.strip():
+                raise ValueError(f"api.headers {name}: empty request ID; set one or remove the header so one is generated")
         return self
 
     @model_validator(mode="after")

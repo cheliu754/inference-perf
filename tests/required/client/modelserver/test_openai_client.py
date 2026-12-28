@@ -1935,7 +1935,7 @@ async def test_request_id_not_sent_when_header_key_is_empty(
 # once, unchanged, and metric.request_id is "fixed-id".
 @pytest.mark.asyncio
 async def test_request_id_from_api_headers_is_kept(mock_client: MagicMock, mock_data: MagicMock) -> None:
-    mock_client.api_config.headers = {"X-Request-Id": "fixed-id"}
+    mock_client.api_config = APIConfig(type=APIType.Completion, headers={"X-Request-Id": "fixed-id"})
     session = _retrying_session(mock_client, retries=0)
     _post(session).side_effect = [_ok_ctx()]
 
@@ -1953,8 +1953,7 @@ async def test_request_id_from_api_headers_is_kept(mock_client: MagicMock, mock_
 async def test_request_id_from_api_headers_sent_but_not_reported_when_header_key_is_empty(
     mock_client: MagicMock, mock_data: MagicMock
 ) -> None:
-    mock_client.api_config.request_id_header_key = ""
-    mock_client.api_config.headers = {"X-Request-Id": "fixed-id"}
+    mock_client.api_config = APIConfig(type=APIType.Completion, request_id_header_key="", headers={"X-Request-Id": "fixed-id"})
     session = _retrying_session(mock_client, retries=0)
     _post(session).side_effect = [_ok_ctx()]
 
@@ -1971,7 +1970,7 @@ async def test_request_id_from_api_headers_sent_but_not_reported_when_header_key
 # metric.request_id is "trace-42".
 @pytest.mark.asyncio
 async def test_request_id_from_data_headers_is_kept(mock_client: MagicMock, mock_data: MagicMock) -> None:
-    mock_client.api_config.request_id_header_key = "X-Request-ID"
+    mock_client.api_config = APIConfig(type=APIType.Completion, request_id_header_key="X-Request-ID")
     mock_data.headers = {"x-request-id": "trace-42"}
     session = _retrying_session(mock_client, retries=0)
     _post(session).side_effect = [_ok_ctx()]
@@ -1982,6 +1981,27 @@ async def test_request_id_from_data_headers_is_kept(mock_client: MagicMock, mock
     assert [value for name, value in headers.items() if name.lower() == "x-request-id"] == ["trace-42"]
     metric = mock_client.metrics_collector.record_metric.call_args.args[0]
     assert metric.request_id == "trace-42"
+
+
+# When the data's headers set X-Request-Id to "" or "  ", that header is dropped and the POST
+# carries one generated 32-character hex x-request-id instead, which metric.request_id holds.
+@pytest.mark.parametrize("value", ["", "  "])
+@pytest.mark.asyncio
+async def test_empty_request_id_from_data_headers_is_replaced(
+    mock_client: MagicMock, mock_data: MagicMock, value: str
+) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion)
+    mock_data.headers = {"X-Request-Id": value}
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    sent = [value for name, value in headers.items() if name.lower() == "x-request-id"]
+    assert len(sent) == 1 and re.fullmatch(r"[0-9a-f]{32}", sent[0])
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == sent[0]
 
 
 # --- Server-reported request ID (#685) ---

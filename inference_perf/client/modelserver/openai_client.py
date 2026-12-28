@@ -423,12 +423,14 @@ def _update_headers_case_insensitive(target: dict[str, str], source: dict[str, s
 
 
 def _ensure_request_id(headers: dict[str, str], header_key: Optional[str]) -> Optional[str]:
-    """Return the ID sent under ``header_key``, generating one unless the headers set it; None if no key is set."""
+    """Return the ID sent under ``header_key``, generating one unless the headers set a non-empty one; None if no key is set."""
     if not header_key:
         return None
-    for name, value in headers.items():
-        if name.lower() == header_key.lower():
-            return value
+    for name in [name for name in headers if name.lower() == header_key.lower()]:
+        if headers[name].strip():
+            return headers[name]
+        # An empty ID, as a trace's headers can carry, is replaced so the request still has one.
+        del headers[name]
     request_id = uuid.uuid4().hex
     headers[header_key] = request_id
     return request_id
